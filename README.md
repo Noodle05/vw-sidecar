@@ -42,4 +42,4 @@ containers:
 go build -o vw-sidecar .
 ```
 
-Requires Go 1.22+.
+Requires Go 1.26+.
