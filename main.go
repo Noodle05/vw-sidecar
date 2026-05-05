@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/lib/pq"
@@ -32,7 +34,7 @@ func main() {
 
 	slog.Info("vw-sidecar starting", "internal_url", internalURL)
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -66,10 +68,10 @@ func main() {
 	}
 }
 
-var listenerHealthy bool
+var listenerHealthy atomic.Bool
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
-	if !listenerHealthy {
+	if !listenerHealthy.Load() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		w.Write([]byte("not connected"))
 		return
@@ -79,7 +81,7 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func listen(ctx context.Context, databaseURL, internalURL string, client *http.Client) error {
-	listenerHealthy = false
+	listenerHealthy.Store(false)
 
 	// Track permanent errors to exit rather than retry
 	permErr := make(chan error, 1)
@@ -107,18 +109,18 @@ func listen(ctx context.Context, databaseURL, internalURL string, client *http.C
 	if err := listener.Ping(); err != nil {
 		return fmt.Errorf("startup ping failed: %w", err)
 	}
-	listenerHealthy = true
+	listenerHealthy.Store(true)
 	slog.Info("connected to PostgreSQL, listening on vw_events")
 
 	for {
 		select {
 		case err := <-permErr:
-			listenerHealthy = false
+			listenerHealthy.Store(false)
 			return fmt.Errorf("permanent error, not retrying: %w", err)
 
 		case n := <-listener.Notify:
 			if n == nil {
-				listenerHealthy = false
+				listenerHealthy.Store(false)
 				return fmt.Errorf("listener channel closed, reconnecting")
 			}
 			slog.Debug("notification received", "table", n.Channel)
@@ -128,13 +130,13 @@ func listen(ctx context.Context, databaseURL, internalURL string, client *http.C
 
 		case <-time.After(30 * time.Second):
 			if err := listener.Ping(); err != nil {
-				listenerHealthy = false
+				listenerHealthy.Store(false)
 				return fmt.Errorf("ping failed: %w", err)
 			}
 			slog.Debug("ping ok")
 
 		case <-ctx.Done():
-			listenerHealthy = false
+			listenerHealthy.Store(false)
 			return ctx.Err()
 		}
 	}
